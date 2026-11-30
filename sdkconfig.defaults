@@ -42,6 +42,9 @@ CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_0=n
 CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_1=n
 CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_2=y
 CONFIG_LV_USE_QRCODE=y
+# Back on Wi-Fi faster after a restart (every app switch is one): ask DHCP for the last address again, no
+# discover/offer (devkit 1.13, docs/app-guide.md 8). Kept in NVS dhcp_state, shared with Yay.
+CONFIG_LWIP_DHCP_RESTORE_LAST_IP=y
 # Boot time: the 8 MB PSRAM test costs ~420 ms on every start (each app switch is a restart).
 CONFIG_SPIRAM_MEMTEST=n
 # Development commands (yay tap|double|hold|say|launch); turn off for a release.
