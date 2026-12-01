@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from hmac import compare_digest
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address
 import json
 import logging
 import os
@@ -212,12 +213,15 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    listen_host = IPv4Address(os.environ["MIJIA_LISTEN_HOST"])
+    if not listen_host.is_loopback:
+        raise ValueError("the authorization service must listen on IPv4 loopback")
     credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
     key = (credentials / "gateway-key").read_bytes().strip()
     keys = json.loads((credentials / "device-keys").read_bytes())
     if len(key) < 32:
         raise ValueError("gateway key is too short")
-    with Server(("127.0.0.1", 8787), Handler) as server:
+    with Server((str(listen_host), 8787), Handler) as server:
         server.authorization = b"Bearer " + key
         server.device_keys = {device: ("Bearer " + token).encode() for device, token in keys.items()}
         server.pairings = Pairings()

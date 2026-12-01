@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/tikpal-mijia
+Environment=MIJIA_LISTEN_HOST=127.0.0.1
 ExecStart=/opt/tikpal-mijia/venv/bin/python -B /opt/tikpal-mijia/mijia_service.py
 LoadCredential=gateway-key:/etc/tikpal-mijia/gateway-key
 LoadCredential=device-keys:/etc/tikpal-mijia/device-keys.json

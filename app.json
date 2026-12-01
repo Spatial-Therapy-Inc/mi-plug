@@ -1,7 +1,7 @@
 {
   "slug": "home-switch",
   "kind": "extension",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "name": {
     "zh": "家电开关",
     "en": "Home Switch"

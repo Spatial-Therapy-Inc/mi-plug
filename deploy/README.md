@@ -1,6 +1,6 @@
 # 米家授权服务
 
-`tikpal-mijia.service` 使用独立的 Python 虚拟环境，在 ECS 的 `127.0.0.1:8787` 运行。Caddy 将 `https://dev.tikpal.cn/mijia/v1/pairing` 转发到它，`GET /healthz` 检查进程状态。
+`tikpal-mijia.service` 使用独立的 Python 虚拟环境，通过 `MIJIA_LISTEN_HOST` 配置 ECS 的监听地址。服务只接受 IPv4 回环地址，默认部署监听 `127.0.0.1:8787`。Caddy 将 `https://dev.tikpal.cn/mijia/v1/pairing` 转发到它，`GET /healthz` 检查进程状态。
 
 ## 独立内测圆屏
 
