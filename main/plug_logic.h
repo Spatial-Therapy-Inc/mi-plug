@@ -66,6 +66,8 @@ typedef enum {
 /** An answer to plug_req_get / plug_req_set (`kind` the device's). For a get, `on` is the power (set only when
  *  OK); `id`, when not NULL, gets the answer's "id" (0 without one). */
 plug_reply_t plug_reply(plug_kind_t kind, const char *json, size_t len, bool *on, uint32_t *id);
+/** A power read must contain a value, even if the device responded successfully. */
+plug_reply_t plug_reply_read(plug_kind_t kind, const char *json, size_t len, bool *on);
 
 #ifdef __cplusplus
 }

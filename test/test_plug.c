@@ -203,6 +203,14 @@ static int test_requests(void) {
     CHECK(REPLY(PLUG_MIOT, "{\"result\":[],\"id\":15}") == PLUG_REPLY_ERROR);
     CHECK(REPLY(PLUG_MIOT, "not json") == PLUG_REPLY_MALFORMED);
 #undef REPLY
+    plug_t cuco = {.model = "cuco.plug.v3", .siid = 2, .piid = 1};
+    CHECK(plug_req_get(&cuco, 16, j, sizeof(j)) &&
+          !strcmp(j, "{\"id\":16,\"method\":\"get_properties\",\"params\":[{\"did\":\"power\",\"siid\":2,\"piid\":1}]}"));
+    const char *reading = "{\"id\":16,\"result\":[{\"did\":\"power\",\"siid\":2,\"piid\":1,\"code\":0,\"value\":false}]}";
+    const char *ack = "{\"id\":16,\"result\":[{\"did\":\"power\",\"siid\":2,\"piid\":1,\"code\":0}]}";
+    CHECK(plug_reply_read(PLUG_MIOT, reading, strlen(reading), &on) == PLUG_REPLY_OK && !on);
+    CHECK(plug_reply_read(PLUG_MIOT, ack, strlen(ack), &on) == PLUG_REPLY_MALFORMED);
+    CHECK(plug_reply_read(PLUG_POWER, "{\"result\":[\"ok\"]}", strlen("{\"result\":[\"ok\"]}"), &on) == PLUG_REPLY_MALFORMED);
     return 0;
 }
 

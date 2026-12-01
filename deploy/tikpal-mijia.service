@@ -1,0 +1,22 @@
+[Unit]
+Description=Tikpal Xiaomi Home authorization
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tikpal-mijia
+ExecStart=/opt/tikpal-mijia/venv/bin/python -B /opt/tikpal-mijia/mijia_service.py
+LoadCredential=gateway-key:/etc/tikpal-mijia/gateway-key
+LoadCredential=device-keys:/etc/tikpal-mijia/device-keys.json
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+UMask=0077
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

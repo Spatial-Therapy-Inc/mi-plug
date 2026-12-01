@@ -9,3 +9,4 @@ shots/
 heap.json
 ai-selfreview.json
 *.tikpal
+/devices.json

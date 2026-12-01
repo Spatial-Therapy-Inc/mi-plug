@@ -1,0 +1,3 @@
+requests==2.34.2
+pycryptodome==4.6.0
+Pillow==13.0.0

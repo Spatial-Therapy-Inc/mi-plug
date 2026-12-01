@@ -1,5 +1,4 @@
-// What both ways of managing home-switch's devices use: `yk cmd homeswitch.*` over USB (main.c) and the config page on
-// the home network (webcfg.c). Each call takes the app's lock itself; call from a task whose stack is in internal
+// Device management over USB. Each call takes the app's lock itself; call from a task whose stack is in internal
 // RAM (the list is saved to NVS). Tokens never come back out.
 #pragma once
 
@@ -7,6 +6,7 @@
 
 #include "cJSON.h"
 #include "esp_err.h"
+#include "plug_logic.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,6 +18,8 @@ void mp_describe(cJSON *reply);
 /** {"name","ip","token","model"?,"siid"?,"piid"?}: adds, or replaces the device of the same name. On
  *  ESP_ERR_INVALID_ARG `*field` names the bad field; ESP_ERR_NO_MEM when the list is full. */
 esp_err_t mp_add(const cJSON *args, const char **field, bool *replaced);
+/** Saves by device ID while keeping any existing alias. */
+esp_err_t mp_add_verified(const plug_t *plug, bool on);
 esp_err_t mp_remove(const char *name);
 /** ESP_ERR_INVALID_ARG for an empty or too long name, ESP_ERR_INVALID_STATE when `new_name` is taken. */
 esp_err_t mp_rename(const char *name, const char *new_name);

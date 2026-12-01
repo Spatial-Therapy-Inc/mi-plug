@@ -128,7 +128,7 @@ size_t plug_req_set(const plug_t *p, uint32_t id, bool on, char *out, size_t cap
     }
 }
 
-plug_reply_t plug_reply(plug_kind_t kind, const char *json, size_t len, bool *on, uint32_t *id) {
+static plug_reply_t read_reply(plug_kind_t kind, const char *json, size_t len, bool *on, uint32_t *id, bool read) {
     const char *end = json + len;
     if (id) {
         long long n = 0;
@@ -146,6 +146,7 @@ plug_reply_t plug_reply(plug_kind_t kind, const char *json, size_t len, bool *on
         const char *c = mj_get(first, end, "code");
         if (c && (!mj_long(c, end, &code) || code != 0)) return PLUG_REPLY_ERROR;
         const char *v = mj_get(first, end, "value");
+        if (read && (!c || !v)) return PLUG_REPLY_MALFORMED;
         if (v && on) {
             bool ok;
             const bool value = mj_bool(v, end, &ok);
@@ -157,7 +158,7 @@ plug_reply_t plug_reply(plug_kind_t kind, const char *json, size_t len, bool *on
     // miIO: ["ok"] after a set; ["on"] / ["off"] or [true] / [false] after a get
     char text[8];
     if (mj_text(first, end, text, sizeof(text)) >= 0) {
-        if (!strcmp(text, "ok")) return PLUG_REPLY_OK;
+        if (!strcmp(text, "ok")) return read ? PLUG_REPLY_MALFORMED : PLUG_REPLY_OK;
         if (!strcmp(text, "on") || !strcmp(text, "off")) {
             if (on) *on = !strcmp(text, "on");
             return PLUG_REPLY_OK;
@@ -169,4 +170,12 @@ plug_reply_t plug_reply(plug_kind_t kind, const char *json, size_t len, bool *on
     if (!ok) return PLUG_REPLY_MALFORMED;
     if (on) *on = value;
     return PLUG_REPLY_OK;
+}
+
+plug_reply_t plug_reply(plug_kind_t kind, const char *json, size_t len, bool *on, uint32_t *id) {
+    return read_reply(kind, json, len, on, id, false);
+}
+
+plug_reply_t plug_reply_read(plug_kind_t kind, const char *json, size_t len, bool *on) {
+    return read_reply(kind, json, len, on, NULL, true);
 }

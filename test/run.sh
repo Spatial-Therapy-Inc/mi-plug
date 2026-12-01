@@ -8,9 +8,9 @@ cc -std=c11 -Wall -Wextra -Werror -O1 -o "$OUT/test_plug" test_plug.c ../main/mp
 "$OUT/test_plug"
 rm -rf "$OUT"
 
-# The config page's import (main/page.html) against an extractor -o file, when Node.js is there.
-if command -v node >/dev/null; then
-  node test_page.mjs
+if command -v python3 >/dev/null && python3 -c 'import requests; from Crypto.Cipher import ARC4; from PIL import Image' >/dev/null 2>&1; then
+  python3 test_mijia.py
+  python3 test_mijia_service.py
 else
-  echo "config page check skipped: no node"
+  echo "Xiaomi pairing checks skipped: install tools/requirements-mijia.txt"
 fi

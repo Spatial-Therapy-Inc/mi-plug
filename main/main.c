@@ -1,7 +1,7 @@
 // home-switch（家电开关）: switches the user's own Xiaomi Wi-Fi devices (plugs, lights, fans…) on and off from the round
-// screen, straight over the home network with the miIO protocol. A self-use prototype: nothing goes to the
-// internet. Devices (IP, token, model) are added from a phone: hold the side key, scan the QR code, and the config
-// page on the home network (webcfg.c) adds, imports, renames and tries them; or over USB (`yk cmd homeswitch.*`).
+// screen, straight over the home network with the miIO protocol. The pilot HTTPS service or USB companion obtains
+// a Xiaomi authorization QR. The round screen displays it, checks the account's devices over the LAN and adds the
+// reachable switches. Devices can also be managed over USB.
 //
 // One device a page: tap the big circle or the side key to switch it, swipe left or right for the next one. Yay can
 // open the app with {"action":"on|off|toggle","device":"台灯"}.
@@ -9,6 +9,7 @@
 // Start-up follows the template: NVS -> yk_app_start -> board -> side key -> Yaykit Link -> screen -> console ->
 // yk_app_ready -> Wi-Fi.
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "board.h"
@@ -24,10 +25,11 @@
 #include "freertos/task.h"
 #include "mi_plug.h"
 #include "miio_lan.h"
+#include "mijia.h"
+#include "mijia_net.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "plug_logic.h"
-#include "webcfg.h"
 #include "yaykit_app.h"
 #include "yaykit_key.h"
 #include "yaykit_link.h"
@@ -39,9 +41,13 @@
 static const char *TAG = "home-switch";
 
 #define NVS_NS "yk_homeswitch"
-#define CIRCLE_D 220
-#define CIRCLE_CY 225
+#define CIRCLE_D 212
+#define CIRCLE_CY 216
 #define SWIPE_PX 60
+#define CFG_QR_CY 211
+#define CFG_QR_PLATE 272
+#define CFG_FEEDBACK_D 214
+#define CFG_TIMEOUT_MS (10 * 60 * 1000)
 
 // ---------------------------------------------------------------- state (s_lock guards it; the UI reads a copy)
 
@@ -140,7 +146,9 @@ static void run_job(const job_t *job) {
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     // The list may have changed meanwhile (yk cmd): only write back to the same device.
-    if (job->index < s_list.count && !strcmp(s_list.items[job->index].name, p.name)) {
+    if (job->index < s_list.count && !strcmp(s_list.items[job->index].name, p.name) &&
+        s_list.items[job->index].device_id == old_id && !strcmp(s_list.items[job->index].ip, old_ip) &&
+        !strcmp(s_list.items[job->index].token, p.token)) {
         plug_t *kept = &s_list.items[job->index];
         if (err == ESP_OK) {
             s_power[job->index] = now ? POWER_ON : POWER_OFF;
@@ -171,13 +179,20 @@ static void worker(void *arg) {
 
 // ---------------------------------------------------------------- the screen (LVGL task / board lock only)
 
-static lv_obj_t *s_screen, *s_name, *s_circle, *s_big, *s_status, *s_dots[PLUG_MAX], *s_empty[3];
-static lv_obj_t *s_cfg, *s_cfg_qr, *s_cfg_title, *s_cfg_addr;  // the config page's QR code, over the page
+static lv_obj_t *s_screen, *s_name, *s_circle, *s_big, *s_status, *s_swipe, *s_manage, *s_empty[3];
+static lv_obj_t *s_cfg, *s_cfg_plate, *s_cfg_scan, *s_cfg_title, *s_cfg_addr, *s_cfg_action, *s_cfg_done_label;
+static lv_obj_t *s_cfg_feedback, *s_cfg_count, *s_cfg_caption;
+static lv_draw_buf_t *s_cfg_qr_buf;
 static lv_point_t s_press;
+static uint32_t s_press_ms;
 static bool s_pressing_circle;
+static bool s_control_on;
 static bool s_cfg_open;
-static char s_cfg_url[96];               // http://<ip>/#k=<key>, "" without a network
+static uint32_t s_cfg_opened_ms;
+static mijia_status_t s_cfg_last;
 static volatile bool s_want_cfg_toggle;  // the side key held: open / close the config page
+
+static void open_cfg(void);
 
 static bool in_circle(const lv_point_t *p) {
     const int dx = p->x - YK_CX, dy = p->y - CIRCLE_CY;
@@ -194,6 +209,15 @@ static void select_page(int index) {
     if (unknown) post(JOB_READ, s_current, false);
 }
 
+static void control_current(void) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const int index = s_current;
+    const bool ready = index < s_list.count && s_note[index] != NOTE_BUSY;
+    const bool known = ready && s_power[index] != POWER_UNKNOWN;
+    xSemaphoreGive(s_lock);
+    if (ready) post(known ? JOB_TOGGLE : JOB_READ, index, false);
+}
+
 static void on_touch(lv_event_t *e) {
     const lv_event_code_t code = lv_event_get_code(e);
     lv_indev_t *indev = lv_indev_active();
@@ -202,21 +226,32 @@ static void on_touch(lv_event_t *e) {
     lv_indev_get_point(indev, &p);
     if (code == LV_EVENT_PRESSED) {
         s_press = p;
+        s_press_ms = lv_tick_get();
         // Pulled down from the top edge: the system's, never ours (review rule F-05).
         s_pressing_circle = p.y > 40 && in_circle(&p) && s_list.count > 0;
         if (s_pressing_circle) lv_obj_set_style_bg_opa(s_circle, LV_OPA_70, 0);  // shows within 100 ms
         yk_app_input();
         return;
     }
-    if (code != LV_EVENT_RELEASED) return;
-    if (s_pressing_circle) lv_obj_set_style_bg_opa(s_circle, LV_OPA_COVER, 0);
-    if (s_press.y <= 40) return;
     const int dx = p.x - s_press.x, dy = p.y - s_press.y;
+    if (code == LV_EVENT_PRESSING || code == LV_EVENT_PRESS_LOST) {
+        if (s_pressing_circle && (abs(dx) > 10 || abs(dy) > 10 || code == LV_EVENT_PRESS_LOST)) {
+            s_pressing_circle = false;
+            lv_obj_set_style_bg_opa(s_circle, LV_OPA_COVER, 0);
+        }
+        return;
+    }
+    if (code != LV_EVENT_RELEASED) return;
+    const bool tap = s_pressing_circle && in_circle(&p) && abs(dx) <= 10 && abs(dy) <= 10 &&
+                     lv_tick_elaps(s_press_ms) < 1500;
+    s_pressing_circle = false;
+    lv_obj_set_style_bg_opa(s_circle, LV_OPA_COVER, 0);
+    if (s_press.y <= 40) return;
     if (dx > SWIPE_PX || dx < -SWIPE_PX) {
         if ((dx > 0 ? dx : -dx) > (dy > 0 ? dy : -dy)) select_page(s_current + (dx < 0 ? 1 : -1));
         return;
     }
-    if (s_pressing_circle && in_circle(&p)) post(JOB_TOGGLE, s_current, false);
+    if (tap) control_current();
 }
 
 static void on_cfg_button(lv_event_t *e) {
@@ -225,30 +260,201 @@ static void on_cfg_button(lv_event_t *e) {
     s_want_cfg_toggle = true;  // acted on in the LVGL timer
 }
 
+static void on_cfg_action(lv_event_t *e) {
+    if (s_cfg_last.phase == MIJIA_FAILED && mijia_net_configured()) {
+        yk_app_input();
+        open_cfg();
+    } else {
+        on_cfg_button(e);
+    }
+}
+
+static void arc(lv_layer_t *layer, int x, int y, int radius, int width, uint32_t color, int start, int end) {
+    lv_draw_arc_dsc_t draw;
+    lv_draw_arc_dsc_init(&draw);
+    draw.center = (lv_point_t){x, y};
+    draw.radius = radius;
+    draw.width = width;
+    draw.color = lv_color_hex(color);
+    draw.rounded = true;
+    draw.start_angle = start;
+    draw.end_angle = end;
+    lv_draw_arc(layer, &draw);
+}
+
+static void draw_cfg_ring(lv_event_t *e) {
+    if (lv_obj_is_hidden(s_cfg_plate)) return;
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_area_t bounds;
+    lv_obj_get_coords(s_cfg, &bounds);
+    const int cx = bounds.x1 + YK_CX, cy = bounds.y1 + CFG_QR_CY;
+
+    arc(layer, cx, cy, 186, 2, YK_PANEL, 141, 219);
+    arc(layer, cx, cy, 186, 2, YK_PANEL, 321, 399);
+
+    // The bars sit beside the QR plate, outside the scanner's quiet zone.
+    static const int bars[][3] = {{148, -70, 5}, {158, -48, 9}, {163, -25, 6}, {165, 0, 10},
+                                  {163, 25, 7}, {158, 48, 10}, {148, 70, 5}};
+    lv_draw_line_dsc_t line;
+    lv_draw_line_dsc_init(&line);
+    line.width = 3;
+    line.round_start = line.round_end = true;
+    for (int side = -1; side <= 1; side += 2) {
+        for (size_t i = 0; i < sizeof(bars) / sizeof(bars[0]); i++) {
+            const int x = bars[i][0], y = bars[i][1], half = bars[i][2];
+            const int slope = y * half / x;
+            line.p1.x = cx + side * (x - half);
+            line.p1.y = cy + y - slope;
+            line.p2.x = cx + side * (x + half);
+            line.p2.y = cy + y + slope;
+            line.color = lv_color_hex(i == 3 ? YK_SAGE : YK_INK3);
+            lv_draw_line(layer, &line);
+        }
+    }
+}
+
+static void draw_feedback(lv_event_t *e) {
+    lv_area_t box;
+    lv_obj_get_coords(s_cfg_feedback, &box);
+    lv_layer_t *layer = lv_event_get_layer(e);
+    const int x = box.x1 + CFG_FEEDBACK_D / 2, y = box.y1 + CFG_FEEDBACK_D / 2;
+    const mijia_phase_t phase = s_cfg_last.phase;
+    const bool success = phase == MIJIA_READY && s_cfg_last.synced > 0;
+    arc(layer, x, y, CFG_FEEDBACK_D / 2 - 2, 2, success ? YK_SAGE : YK_INK3, 0, 360);
+    if (success) {
+        lv_draw_line_dsc_t tick;
+        lv_draw_line_dsc_init(&tick);
+        tick.width = 3;
+        tick.color = lv_color_hex(YK_SAGE_TEXT);
+        tick.round_start = tick.round_end = true;
+        tick.p1 = (lv_point_precise_t){x - 8, y - 77};
+        tick.p2 = (lv_point_precise_t){x - 2, y - 71};
+        lv_draw_line(layer, &tick);
+        tick.p1 = tick.p2;
+        tick.p2 = (lv_point_precise_t){x + 9, y - 82};
+        lv_draw_line(layer, &tick);
+    } else if (phase == MIJIA_FAILED) {
+        arc(layer, x, y, CFG_FEEDBACK_D / 2 - 2, 3, YK_CORAL, 227, 313);
+    } else if (phase == MIJIA_STARTING || phase == MIJIA_VERIFY) {
+        arc(layer, x, y, CFG_FEEDBACK_D / 2 - 2, 3, YK_SAGE, 228, 312);
+    }
+}
+
+static bool draw_provider_qr(const mijia_qr_t *qr) {
+    if (!s_cfg_qr_buf || !qr->size) return false;
+    // Scale by whole pixels and keep at least four blank modules on every side.
+    const int scale = CFG_QR_PLATE / (qr->size + 8);
+    const int margin = (CFG_QR_PLATE - qr->size * scale) / 2;
+    for (int y = 0; y < CFG_QR_PLATE; y++) {
+        uint8_t *row = lv_draw_buf_goto_xy(s_cfg_qr_buf, 0, y);
+        memset(row, 0, s_cfg_qr_buf->header.stride);
+        if (y < margin || y >= margin + qr->size * scale) continue;
+        const int sy = (y - margin) / scale;
+        for (int x = 0; x < qr->size * scale; x++) {
+            const int bit = sy * qr->size + x / scale;
+            if (qr->bits[bit / 8] & (0x80 >> (bit % 8)))
+                row[(margin + x) / 8] |= 0x80 >> ((margin + x) % 8);
+        }
+    }
+    lv_canvas_set_draw_buf(s_cfg_scan, s_cfg_qr_buf);
+    lv_obj_invalidate(s_cfg_scan);
+    return true;
+}
+
 static void show_cfg(void) {
     lv_obj_set_hidden(s_cfg, !s_cfg_open);
     if (!s_cfg_open) return;
-    if (s_cfg_url[0]) {
-        lv_label_set_text(s_cfg_title, T("用手机扫码设置", "Scan to set up"));
-        if (lv_qrcode_update(s_cfg_qr, s_cfg_url, strlen(s_cfg_url)) != LV_RESULT_OK) ESP_LOGW(TAG, "QR failed");
-        // The address without the key: the key is only for the phone that scans.
-        const char *host = s_cfg_url + strlen("http://");
-        const char *slash = strchr(host, '/');
-        char addr[32];
-        snprintf(addr, sizeof(addr), "%.*s", slash ? (int)(slash - host) : 31, host);
-        lv_label_set_text(s_cfg_addr, addr);
-        lv_obj_set_hidden(s_cfg_qr, false);
+    mijia_qr_t qr = {0};
+    s_cfg_last = mijia_status(&qr);
+    const mijia_phase_t phase = s_cfg_last.phase;
+    yk_app_keep_screen_on(phase != MIJIA_READY && phase != MIJIA_FAILED);
+    bool shown = false;
+    const char *button = T("完成", "Done");
+    uint32_t button_color = YK_PANEL;
+    lv_obj_set_hidden(s_cfg_feedback, phase == MIJIA_SCAN);
+    lv_obj_set_hidden(s_cfg_scan, phase != MIJIA_SCAN);
+    if (phase == MIJIA_SCAN) {
+        button = T("取消", "Cancel");
+        lv_label_set_text(s_cfg_title, T("米家扫码授权", "Scan with Xiaomi Home"));
+        shown = draw_provider_qr(&qr);
+        lv_label_set_text(s_cfg_addr, shown ? T("用米家 App 扫码并确认登录", "Scan and approve in Xiaomi Home")
+                                           : T("二维码无法显示，请重试", "QR unavailable. Try again."));
+        memset(&qr, 0, sizeof(qr));
+    } else if (phase == MIJIA_FAILED) {
+        lv_label_set_text(s_cfg_title, T("米家授权未完成", "Authorization incomplete"));
+        lv_label_set_text(s_cfg_count, "!");
+        lv_obj_set_style_text_color(s_cfg_count, lv_color_hex(YK_CORAL_TEXT), 0);
+        const bool standalone = mijia_net_configured();
+        lv_label_set_text(s_cfg_caption, standalone ? "" : T("请重新授权", "Try again"));
+        lv_label_set_text(s_cfg_addr, standalone ? "" : T("在电脑上重新启动扫码工具", "Restart the setup tool on your computer"));
+        button = standalone ? T("重新授权", "Try again") : T("返回", "Back");
+        if (standalone) button_color = YK_CORAL;
+    } else if (phase != MIJIA_IDLE) {
+        const bool done = phase == MIJIA_READY;
+        char count[16], hint[96] = "";
+        snprintf(count, sizeof(count), "%d", s_cfg_last.synced);
+        lv_label_set_text(s_cfg_title, done ? T("米家授权完成", "Xiaomi Home connected")
+                                           : phase == MIJIA_VERIFY ? T("正在识别设备", "Finding devices")
+                                                             : T("正在连接米家", "Connecting to Xiaomi Home"));
+        lv_label_set_text(s_cfg_count, done ? count : "…");
+        lv_label_set_text(s_cfg_caption, done ? T("台设备可控制", s_cfg_last.synced == 1 ? "Device ready" : "Devices ready")
+                                              : phase == MIJIA_VERIFY ? T("验证局域网连接", "Checking local access")
+                                                                : T("获取授权二维码", "Getting a sign-in code"));
+        lv_obj_set_style_text_color(s_cfg_count, lv_color_hex(done ? YK_SAGE_TEXT : YK_INK2), 0);
+        if (done) {
+            const int waiting = s_cfg_last.found - s_cfg_last.synced;
+            if (waiting > 0) snprintf(hint, sizeof(hint), T("列表已满，另有 %d 台", "List full · %d more found"), waiting);
+            else if (!s_cfg_last.synced) snprintf(hint, sizeof(hint), "%s", T("检查设备是否在同一 Wi-Fi", "Check the devices' Wi-Fi"));
+            if (s_cfg_last.synced) {
+                button = T("开始控制", "Start controlling");
+                button_color = YK_SAGE;
+            }
+        } else {
+            button = T("取消", "Cancel");
+        }
+        lv_label_set_text(s_cfg_addr, hint);
     } else {
-        lv_label_set_text(s_cfg_title, T("回 Tikpal 设置网络", "Set up Wi-Fi in Tikpal"));
-        lv_label_set_text(s_cfg_addr, "");
-        lv_obj_set_hidden(s_cfg_qr, true);
+        const bool online = yk_wifi_state() == YK_WIFI_CONNECTED;
+        const bool standalone = mijia_net_configured();
+        lv_label_set_text(s_cfg_title, T("连接米家设备", "Connect Xiaomi Home"));
+        lv_label_set_text(s_cfg_count, online && !standalone ? "USB" : "…");
+        lv_obj_set_style_text_color(s_cfg_count, lv_color_hex(YK_INK), 0);
+        lv_label_set_text(s_cfg_caption, !online ? T("等待 Wi-Fi", "Waiting for Wi-Fi")
+                         : standalone ? T("准备授权", "Preparing authorization") : T("连接电脑", "Connect to a computer"));
+        lv_label_set_text(s_cfg_addr, !online ? T("回 Tikpal 设置网络", "Set up Wi-Fi in Tikpal")
+                         : standalone ? "" : T("启动电脑端米家授权工具", "Start the Xiaomi Home setup tool"));
+        button = T("返回", "Back");
     }
+    lv_label_set_text(s_cfg_done_label, button);
+    lv_obj_set_style_bg_color(s_cfg_action, lv_color_hex(button_color), 0);
+    lv_obj_set_style_text_color(s_cfg_done_label, lv_color_hex(button_color == YK_PANEL ? YK_INK : YK_PAPER), 0);
+    lv_obj_set_hidden(s_cfg_plate, !shown);
+    lv_obj_invalidate(s_cfg);
+}
+
+static void draw_power(lv_event_t *e) {
+    lv_area_t box;
+    lv_obj_get_coords(s_circle, &box);
+    lv_layer_t *layer = lv_event_get_layer(e);
+    const int cx = box.x1 + CIRCLE_D / 2, cy = box.y1 + 81;
+    const uint32_t color = s_control_on ? YK_SAGE_TEXT : YK_INK;
+    arc(layer, cx, box.y1 + CIRCLE_D / 2, CIRCLE_D / 2 - 3, 2, s_control_on ? YK_SAGE : YK_INK3, 0, 360);
+    arc(layer, cx, cy, 32, 5, color, 305, 595);
+    lv_draw_line_dsc_t line;
+    lv_draw_line_dsc_init(&line);
+    line.p1.x = line.p2.x = cx;
+    line.p1.y = cy - 33;
+    line.p2.y = cy - 5;
+    line.width = 5;
+    line.round_start = line.round_end = true;
+    line.color = lv_color_hex(color);
+    lv_draw_line(layer, &line);
 }
 
 static void build(void) {
     lv_obj_clean(s_screen);
-    memset(s_dots, 0, sizeof(s_dots));
-    s_name = yk_ui_label(s_screen, "", 33, 52, 400, YK_SIZE_HEADING, YK_INK);
+    if (s_cfg_qr_buf) lv_draw_buf_destroy(s_cfg_qr_buf);
+    s_name = yk_ui_label(s_screen, "", 105, 59, 256, YK_SIZE_HEADING, YK_INK);
     lv_label_set_long_mode(s_name, LV_LABEL_LONG_DOT);
 
     s_circle = lv_obj_create(s_screen);
@@ -260,25 +466,18 @@ static void build(void) {
     lv_obj_set_style_pad_all(s_circle, 0, 0);
     lv_obj_set_clickable(s_circle, false);  // touches go to the screen (on_touch)
     lv_obj_set_scrollable(s_circle, false);
-    s_big = yk_ui_label(s_circle, "", 0, (CIRCLE_D - YK_SIZE_HERO_MIN) / 2 - 8, CIRCLE_D, YK_SIZE_HERO_MIN, YK_INK);
+    lv_obj_add_event_cb(s_circle, draw_power, LV_EVENT_DRAW_MAIN, NULL);
+    s_big = yk_ui_label(s_circle, "", 0, 127, CIRCLE_D, YK_SIZE_HEADING, YK_INK);
 
-    s_status = yk_ui_label(s_screen, "", 43, 350, 380, YK_SIZE_STATUS, YK_INK2);
-    for (int i = 0; i < s_list.count && s_list.count > 1; i++) {
-        lv_obj_t *d = lv_obj_create(s_screen);
-        lv_obj_set_size(d, 10, 10);
-        lv_obj_set_pos(d, YK_CX - (s_list.count * 18 - 8) / 2 + i * 18, 392);
-        lv_obj_set_style_radius(d, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_border_width(d, 0, 0);
-        lv_obj_set_clickable(d, false);
-        lv_obj_set_scrollable(d, false);
-        s_dots[i] = d;
-    }
+    s_status = yk_ui_label(s_screen, "", 58, 330, 350, YK_SIZE_STATUS, YK_INK2);
+    s_swipe = yk_ui_label(s_screen, "", 93, 354, 280, YK_SIZE_MIN, YK_INK2);
+    s_manage = yk_ui_button(s_screen, T("+  添加设备", "+  Add devices"), 145, 375, 176, YK_TOUCH_MIN_H, on_cfg_button, NULL, YK_PANEL);
     s_empty[0] = yk_ui_label(s_screen, T("还没有设备", "No devices yet"), 33, 150, 400, YK_SIZE_HEADING, YK_INK);
-    s_empty[1] = yk_ui_label(s_screen, T("用手机添加，或者按住侧键", "Add from your phone, or hold the side key"), 53, 194, 360,
+    s_empty[1] = yk_ui_label(s_screen, T("授权米家，识别局域网设备", "Connect Xiaomi Home to find devices"), 53, 194, 360,
                              YK_SIZE_MIN, YK_INK2);
     s_empty[2] = yk_ui_button(s_screen, T("添加设备", "Add a device"), 143, 250, 180, 64, on_cfg_button, NULL, YK_CORAL);
 
-    // The config page: a QR code over everything, until closed (the side key held again, or 完成).
+    // Pairing overlay, from the authorization QR through the number of devices synced.
     s_cfg = lv_obj_create(s_screen);
     lv_obj_set_size(s_cfg, 466, 466);
     lv_obj_set_pos(s_cfg, 0, 0);
@@ -287,16 +486,39 @@ static void build(void) {
     lv_obj_set_style_radius(s_cfg, 0, 0);
     lv_obj_set_style_pad_all(s_cfg, 0, 0);
     lv_obj_set_scrollable(s_cfg, false);  // clickable: touches here do not reach the page under it
-    s_cfg_title = yk_ui_label(s_cfg, "", 33, 52, 400, YK_SIZE_HEADING, YK_INK);
-    s_cfg_qr = lv_qrcode_create(s_cfg);
-    lv_qrcode_set_size(s_cfg_qr, 200);
-    lv_qrcode_set_dark_color(s_cfg_qr, lv_color_hex(YK_PAPER));
-    lv_qrcode_set_light_color(s_cfg_qr, lv_color_hex(YK_INK));
-    lv_obj_set_style_border_color(s_cfg_qr, lv_color_hex(YK_INK), 0);
-    lv_obj_set_style_border_width(s_cfg_qr, 8, 0);
-    lv_obj_set_pos(s_cfg_qr, YK_CX - 108, 100);
-    s_cfg_addr = yk_ui_label(s_cfg, "", 83, 322, 300, YK_SIZE_MIN, YK_INK2);
-    yk_ui_button(s_cfg, T("完成", "Done"), 177, 360, 112, 56, on_cfg_button, NULL, YK_PANEL);
+    lv_obj_add_event_cb(s_cfg, draw_cfg_ring, LV_EVENT_DRAW_MAIN, NULL);
+    s_cfg_title = yk_ui_label(s_cfg, "", 95, 42, 276, YK_SIZE_HEADING, YK_INK);
+    s_cfg_plate = lv_obj_create(s_cfg);
+    lv_obj_remove_style_all(s_cfg_plate);
+    lv_obj_set_size(s_cfg_plate, CFG_QR_PLATE, CFG_QR_PLATE);
+    lv_obj_set_pos(s_cfg_plate, YK_CX - CFG_QR_PLATE / 2, CFG_QR_CY - CFG_QR_PLATE / 2);
+    lv_obj_set_style_bg_color(s_cfg_plate, lv_color_hex(YK_INK), 0);
+    lv_obj_set_style_bg_opa(s_cfg_plate, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_cfg_plate, 12, 0);
+    lv_obj_set_style_clip_corner(s_cfg_plate, true, 0);
+    lv_obj_set_scrollable(s_cfg_plate, false);
+    s_cfg_scan = lv_canvas_create(s_cfg_plate);
+    s_cfg_qr_buf = lv_draw_buf_create(CFG_QR_PLATE, CFG_QR_PLATE, LV_COLOR_FORMAT_I1, LV_STRIDE_AUTO);
+    if (s_cfg_qr_buf) {
+        lv_canvas_set_draw_buf(s_cfg_scan, s_cfg_qr_buf);
+        lv_canvas_set_palette(s_cfg_scan, 0, lv_color_to_32(lv_color_hex(YK_INK), LV_OPA_COVER));
+        lv_canvas_set_palette(s_cfg_scan, 1, lv_color_to_32(lv_color_hex(YK_NIGHT), LV_OPA_COVER));
+        lv_obj_center(s_cfg_scan);
+    }
+    s_cfg_feedback = lv_obj_create(s_cfg);
+    lv_obj_remove_style_all(s_cfg_feedback);
+    lv_obj_set_size(s_cfg_feedback, CFG_FEEDBACK_D, CFG_FEEDBACK_D);
+    lv_obj_set_pos(s_cfg_feedback, YK_CX - CFG_FEEDBACK_D / 2, 221 - CFG_FEEDBACK_D / 2);
+    lv_obj_set_style_bg_color(s_cfg_feedback, lv_color_hex(YK_PANEL), 0);
+    lv_obj_set_style_bg_opa(s_cfg_feedback, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_cfg_feedback, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_scrollable(s_cfg_feedback, false);
+    lv_obj_add_event_cb(s_cfg_feedback, draw_feedback, LV_EVENT_DRAW_MAIN, NULL);
+    s_cfg_count = yk_ui_label(s_cfg_feedback, "", 0, 18, CFG_FEEDBACK_D, YK_SIZE_HERO_MIN, YK_SAGE_TEXT);
+    s_cfg_caption = yk_ui_label(s_cfg_feedback, "", 0, 152, CFG_FEEDBACK_D, YK_SIZE_STATUS, YK_INK);
+    s_cfg_addr = yk_ui_label(s_cfg, "", 80, 351, 306, YK_SIZE_MIN, YK_INK2);
+    s_cfg_action = yk_ui_button(s_cfg, T("完成", "Done"), 136, 375, 194, YK_TOUCH_MIN_H, on_cfg_action, NULL, YK_PANEL);
+    s_cfg_done_label = lv_obj_get_child(s_cfg_action, 0);
     show_cfg();
 }
 
@@ -310,19 +532,20 @@ static void show(void) {
     xSemaphoreGive(s_lock);
 
     const bool empty = count == 0;
-    lv_obj_t *const page[] = {s_name, s_circle, s_status};
+    lv_obj_t *const page[] = {s_name, s_circle, s_status, s_manage};
     for (size_t i = 0; i < sizeof(page) / sizeof(page[0]); i++) lv_obj_set_hidden(page[i], empty);
     for (int i = 0; i < 3; i++) lv_obj_set_hidden(s_empty[i], !empty);
+    lv_obj_set_hidden(s_swipe, count < 2);
     if (empty) return;
 
     lv_label_set_text(s_name, name);
     const bool on = power == POWER_ON;
-    lv_obj_set_style_bg_color(s_circle, lv_color_hex(on ? YK_SAGE : YK_PANEL), 0);
-    lv_label_set_text(s_big, power == POWER_UNKNOWN ? "·" : on ? T("开", "ON") : T("关", "OFF"));
-    lv_obj_set_style_text_color(s_big, lv_color_hex(on ? YK_PAPER : YK_INK2), 0);
-    // A thin ring while it is waiting for the device (the spec's connecting colour).
-    lv_obj_set_style_border_width(s_circle, note == NOTE_BUSY ? 6 : 0, 0);
-    lv_obj_set_style_border_color(s_circle, lv_color_hex(YK_INK3), 0);
+    s_control_on = on;
+    const lv_color_t panel = lv_color_hex(YK_PANEL);
+    lv_obj_set_style_bg_color(s_circle, on ? lv_color_mix(lv_color_hex(YK_SAGE), panel, LV_OPA_20) : panel, 0);
+    lv_label_set_text(s_big, power == POWER_UNKNOWN ? T("未读取", "Unknown") : on ? T("已开启", "On") : T("已关闭", "Off"));
+    lv_obj_set_style_text_color(s_big, lv_color_hex(on ? YK_SAGE_TEXT : YK_INK), 0);
+    lv_obj_invalidate(s_circle);
 
     const yk_wifi_state_t wifi = yk_wifi_state();
     const char *status;
@@ -331,37 +554,30 @@ static void show(void) {
     else if (wifi != YK_WIFI_CONNECTED) status = T("正在连网络", "Connecting…");
     else if (note == NOTE_BUSY) status = power == POWER_UNKNOWN ? T("正在读取", "Checking…") : T("正在切换", "Switching…");
     else if (note == NOTE_UNREACHABLE) status = T("连不上这台设备", "Can't reach it"), color = YK_CORAL_TEXT;
-    else if (note == NOTE_TOKEN) status = T("token 不对，重新添加", "Wrong token: add it again"), color = YK_CORAL_TEXT;
-    else if (note == NOTE_REFUSED) status = T("设备不认这个开关", "It refused: check siid/piid"), color = YK_CORAL_TEXT;
-    else status = on ? T("已打开 · 点一下关", "On · tap to turn off")
-                : power == POWER_OFF ? T("已关闭 · 点一下开", "Off · tap to turn on")
-                                     : T("点一下读取", "Tap to check");
+    else if (note == NOTE_TOKEN) status = T("无法验证设备，请重新添加", "Couldn't verify. Add it again."), color = YK_CORAL_TEXT;
+    else if (note == NOTE_REFUSED) status = T("设备拒绝了开关操作", "The device refused the command"), color = YK_CORAL_TEXT;
+    else status = on ? T("点按关闭", "Tap to turn off")
+                : power == POWER_OFF ? T("点按开启", "Tap to turn on")
+                                     : T("点按读取状态", "Tap to check");
     lv_label_set_text(s_status, status);
     lv_obj_set_style_text_color(s_status, lv_color_hex(color), 0);
-    for (int i = 0; i < count && s_dots[i]; i++)
-        lv_obj_set_style_bg_color(s_dots[i], lv_color_hex(i == current ? YK_SAGE : YK_PANEL), 0);
+    if (count > 1) {
+        char pages[40];
+        snprintf(pages, sizeof(pages), T("左右滑动  ·  %d/%d", "Swipe  ·  %d/%d"), current + 1, count);
+        lv_label_set_text(s_swipe, pages);
+    }
 }
 
-/** Opens the config page: a new key, the server, the QR code; the screen stays on while it is open (F-07). */
+/** Opens one authorization attempt. */
 static void open_cfg(void) {
-    s_cfg_url[0] = 0;
-    if (yk_wifi_state() == YK_WIFI_CONNECTED) {
-        cJSON *wifi = cJSON_CreateObject();
-        yk_wifi_describe(wifi);
-        const char *ip = cJSON_GetStringValue(cJSON_GetObjectItem(wifi, "ip"));
-        char key[WEBCFG_KEY_LEN + 1];
-        if (ip && webcfg_start(key) == ESP_OK) snprintf(s_cfg_url, sizeof(s_cfg_url), "http://%s/#k=%s", ip, key);
-        memset(key, 0, sizeof(key));
-        cJSON_Delete(wifi);
-    }
+    mijia_reset(true);
+    s_cfg_opened_ms = lv_tick_get();
     s_cfg_open = true;
-    yk_app_keep_screen_on(true);
     show_cfg();
 }
 
 static void close_cfg(void) {
-    webcfg_stop();
-    memset(s_cfg_url, 0, sizeof(s_cfg_url));
+    mijia_reset(false);
     s_cfg_open = false;
     yk_app_keep_screen_on(false);
     show_cfg();
@@ -376,21 +592,27 @@ static void tick(lv_timer_t *timer) {
     if (wifi != last_wifi) {
         // Connected now: read the page we are on.
         if (wifi == YK_WIFI_CONNECTED && s_list.count && s_power[s_current] == POWER_UNKNOWN) post(JOB_READ, s_current, false);
-        if (wifi == YK_WIFI_CONNECTED && s_cfg_open && !s_cfg_url[0]) open_cfg();  // the network came: show the code
+        if (s_cfg_open) show_cfg();
         last_wifi = wifi;
         s_dirty = true;
     }
     if (s_key_tap) {
         s_key_tap = false;
         if (s_cfg_open) close_cfg();
-        else if (s_list.count) post(JOB_TOGGLE, s_current, false);
+        else control_current();
     }
     if (s_want_cfg_toggle) {
         s_want_cfg_toggle = false;
         if (s_cfg_open) close_cfg();
         else open_cfg();
     }
-    if (s_cfg_open && webcfg_running() && webcfg_idle_s() > WEBCFG_IDLE_S) close_cfg();
+    if (s_cfg_open && lv_tick_elaps(s_cfg_opened_ms) >= CFG_TIMEOUT_MS) close_cfg();
+    if (s_cfg_open) {
+        const mijia_status_t status = mijia_status(NULL);
+        if (status.phase == MIJIA_IDLE && wifi == YK_WIFI_CONNECTED) mijia_net_start();
+        if (status.phase != s_cfg_last.phase || status.run != s_cfg_last.run || status.synced != s_cfg_last.synced)
+            show_cfg();
+    }
     if (s_rebuild) {
         s_rebuild = false;
         build();
@@ -442,7 +664,7 @@ static void apply_launch(const yk_launch_t *launch) {
     cJSON_Delete(params);
 }
 
-// ---------------------------------------------------------------- managing devices (mi_plug.h): USB and the page
+// ---------------------------------------------------------------- managing devices (mi_plug.h): USB
 
 static const char *const NOTES[] = {[NOTE_BUSY] = "busy", [NOTE_UNREACHABLE] = "unreachable", [NOTE_TOKEN] = "token",
                                     [NOTE_REFUSED] = "refused"};
@@ -516,6 +738,46 @@ esp_err_t mp_add(const cJSON *args, const char **field, bool *replaced) {
     return ESP_OK;
 }
 
+/** Exact match only. A spoken shortcut can still match another device's alias. */
+static int exact_name(const char *name) {
+    for (int i = 0; i < s_list.count; i++)
+        if (!strcmp(s_list.items[i].name, name)) return i;
+    return -1;
+}
+
+esp_err_t mp_add_verified(const plug_t *p, bool on) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int at = -1;
+    for (int i = 0; i < s_list.count; i++) {
+        const plug_t *kept = &s_list.items[i];
+        if (kept->device_id == p->device_id ||
+            (!kept->device_id && !strcmp(kept->ip, p->ip) && !strcasecmp(kept->token, p->token))) at = i;
+    }
+    esp_err_t err = ESP_OK;
+    if (at < 0 && s_list.count == PLUG_MAX) err = ESP_ERR_NO_MEM;
+    else {
+        char alias[PLUG_NAME_MAX];
+        snprintf(alias, sizeof(alias), "%s", at < 0 ? p->name : s_list.items[at].name);
+        if (at < 0) {
+            for (int suffix = 2; exact_name(alias) >= 0; suffix++) {
+                int len = (int)sizeof(alias) - 4;  // room for the space and up to two digits (PLUG_MAX)
+                while (((unsigned char)p->name[len] & 0xc0) == 0x80) len--;
+                snprintf(alias, sizeof(alias), "%.*s %d", len, p->name, suffix);
+            }
+        }
+        if (at < 0) at = s_list.count++;
+        s_list.items[at] = *p;
+        strcpy(s_list.items[at].name, alias);
+        s_power[at] = on ? POWER_ON : POWER_OFF;
+        s_note[at] = NOTE_NONE;
+        if (s_list.count == 1) s_current = at;
+        store_save();
+        s_rebuild = true;
+    }
+    xSemaphoreGive(s_lock);
+    return err;
+}
+
 esp_err_t mp_remove(const char *name) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     int at = -1;
@@ -565,6 +827,24 @@ esp_err_t mp_switch(const char *name, int on) {
 // ---------------------------------------------------------------- yk cmd homeswitch.*: the same over USB
 
 static esp_err_t plug_command(const char *name, const cJSON *args, cJSON *reply, const char **code) {
+    if (!strcmp(name, "homeswitch.mijia.ca")) {
+        esp_err_t err = mijia_net_prepare_ca(args);
+        if (err != ESP_OK) *code = "BAD_PAIRING_DATA";
+        return err;
+    }
+    if (!strcmp(name, "homeswitch.mijia.configure")) {
+        esp_err_t err = mijia_net_configure(args);
+        if (err != ESP_OK) *code = err == ESP_ERR_INVALID_ARG ? "BAD_PAIRING_DATA" : "SAVE_FAILED";
+        return err;
+    }
+    if (!strcmp(name, "homeswitch.mijia")) {
+        const char *op = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "op"));
+        if (op && !strcmp(op, "start") && yk_wifi_state() != YK_WIFI_CONNECTED) {
+            *code = "WIFI_NOT_READY";
+            return ESP_ERR_INVALID_STATE;
+        }
+        return mijia_command(args, reply, code);
+    }
     const char *n = cJSON_GetStringValue(cJSON_GetObjectItem(args, "name"));
     esp_err_t err;
     if (!strcmp(name, "homeswitch.add")) {
@@ -622,6 +902,7 @@ static void start_console(void) {
     esp_console_repl_config_t cfg = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     cfg.prompt = APP_SLUG ">";
     cfg.task_stack_size = 8192;
+    cfg.max_cmdline_length = 1024;  // public base64 CA certificate during USB enrollment
     esp_console_dev_usb_serial_jtag_config_t usb = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_console_new_repl_usb_serial_jtag(&usb, &cfg, &repl));
     esp_console_register_help_command();
@@ -643,6 +924,8 @@ void app_main(void) {
     yk_app_on_leave(on_leave, NULL);
     s_en = yk_app_english();
     s_lock = xSemaphoreCreateMutex();
+    mijia_init();
+    mijia_net_init();
     s_jobs = xQueueCreate(4, sizeof(job_t));
     store_load();
     // 3. Board and screen (dark until the first frame), then the side key.
@@ -668,6 +951,8 @@ void app_main(void) {
     lv_obj_set_scrollable(s_screen, false);
     lv_obj_set_style_bg_color(s_screen, lv_color_hex(YK_PAPER), 0);
     lv_obj_add_event_cb(s_screen, on_touch, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_screen, on_touch, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(s_screen, on_touch, LV_EVENT_PRESS_LOST, NULL);
     lv_obj_add_event_cb(s_screen, on_touch, LV_EVENT_RELEASED, NULL);
     s_rebuild = false;
     build();

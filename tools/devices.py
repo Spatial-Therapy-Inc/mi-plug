@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""home-switch's devices over USB (the round screen plugged in, home-switch open on it): the backup to the config page
-(hold the side key on the round screen and scan the code with your phone).
+"""Manage Home Switch devices over USB with the app open on the round screen.
 
   python3 tools/devices.py add            asks for the name, IP, model and token (the token is typed without echo)
   python3 tools/devices.py list           the devices on the round screen (never their tokens)
@@ -15,34 +14,43 @@ echoed, never in its console history); it is not on this command line (shell his
 stores it.
 """
 import getpass
+import glob
 import json
 import os
 import sys
+import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'devkit', 'firmware', 'tools'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'devkit', 'firmware', 'launcher', 'tools'))
+write_cache = sys.dont_write_bytecode
 try:
-    import yay_dev  # noqa: E402  (the development kit's USB console)
+    sys.dont_write_bytecode = True  # the devkit checkout is read-only
+    from install_usb import Console  # the development kit's USB transport
 except ImportError as e:
     sys.exit(f'{e}: pip install pyserial (and run `git submodule update --init devkit` once)')
+finally:
+    sys.dont_write_bytecode = write_cache
 
 
-def reply_of(con, seconds=8):
-    for _, line in yay_dev.lines(con, seconds, ('YK_OK', 'YK_ERR')):
-        return line
-    return None
+def default_port():
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        ports = sorted(glob.glob('/dev/cu.usbmodem*')) or sorted(glob.glob('/dev/ttyACM*'))
+        if ports:
+            return ports[0]
+        time.sleep(0.2)
+    sys.exit('no USB device found; pass --port')
 
 
 def command(con, name, args=None, secret=False):
-    con.s.reset_input_buffer()
     if secret:
-        yay_dev.send(con, f'yk cmd {name} -')
-        if not yay_dev.wait_for(con, 'YK_ARGS', 5):
+        con.send(f'\r\nyk cmd {name} -\r\n')
+        if not con.wait_for(('YK_ARGS',), 5):
             sys.exit('the round screen did not ask for the device: is home-switch open on it?')
         con.s.write((json.dumps(args, ensure_ascii=False, separators=(',', ':')) + '\n').encode())
     else:
         text = json.dumps(args or {}, ensure_ascii=False, separators=(',', ':'))
-        yay_dev.send(con, f'yk cmd {name} {text}')
-    line = reply_of(con)
+        con.send(f'\r\nyk cmd {name} {text}\r\n')
+    line = con.wait_for(('YK_OK', 'YK_ERR'), 8)
     if not line:
         sys.exit('no answer: is home-switch open on the round screen?')
     if line.startswith('YK_ERR'):
@@ -65,12 +73,13 @@ def ask(prompt, default=''):
 
 def main():
     args = sys.argv[1:]
-    port = yay_dev.default_port()
     if args[:1] == ['--port']:
         port, args = args[1], args[2:]
+    else:
+        port = default_port()
     if not args or args[0] not in ('add', 'list', 'remove', 'rename', 'on', 'off', 'toggle'):
         sys.exit(__doc__)
-    con = yay_dev.Console(port)
+    con = Console(port)
     cmd, rest = args[0], args[1:]
     if cmd == 'list':
         show(command(con, 'homeswitch.list'))

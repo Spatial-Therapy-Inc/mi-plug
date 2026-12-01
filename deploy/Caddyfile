@@ -1,0 +1,18 @@
+dev.tikpal.cn {
+    handle /healthz {
+        reverse_proxy 127.0.0.1:8787
+    }
+
+    @pairing {
+        method POST
+        path /mijia/v1/pairing
+    }
+    handle @pairing {
+        rewrite * /v1/pairing
+        reverse_proxy 127.0.0.1:8787
+    }
+
+    handle {
+        respond 404
+    }
+}
