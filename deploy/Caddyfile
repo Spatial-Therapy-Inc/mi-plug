@@ -1,4 +1,4 @@
-dev.tikpal.cn {
+mijia.tikpal.cn {
     handle /healthz {
         reverse_proxy 127.0.0.1:8787
     }

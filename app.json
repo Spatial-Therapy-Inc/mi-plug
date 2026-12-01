@@ -1,7 +1,7 @@
 {
   "slug": "home-switch",
   "kind": "extension",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "name": {
     "zh": "家电开关",
     "en": "Home Switch"
@@ -71,6 +71,13 @@
   },
   "privacy": {
     "collects": [
+      {
+        "data": "text",
+        "why": {
+          "zh": "米家授权仅用于读取设备列表，令牌只在授权服务内存中处理，读取后丢弃。设备列表、IP 和局域网密钥在服务内存中最多保留 60 秒，在 Tikpal Voice 上保存至删除设备或清除应用数据。",
+          "en": "The service discards Xiaomi authorization from memory after listing devices. It keeps the list, IPs and LAN keys in RAM up to 60 s. Tikpal Voice keeps them until device removal or an app reset."
+        }
+      },
       {
         "data": "usage",
         "why": {

@@ -1,10 +1,10 @@
 # 米家授权服务
 
-`tikpal-mijia.service` 使用独立的 Python 虚拟环境，通过 `MIJIA_LISTEN_HOST` 配置 ECS 的监听地址。服务只接受 IPv4 回环地址，默认部署监听 `127.0.0.1:8787`。Caddy 将 `https://dev.tikpal.cn/mijia/v1/pairing` 转发到它，`GET /healthz` 检查进程状态。
+`tikpal-mijia.service` 使用独立的 Python 虚拟环境，通过 `MIJIA_LISTEN_HOST` 配置 ECS 的监听地址。服务只接受 IPv4 回环地址，默认部署监听 `127.0.0.1:8787`。正式部署由 Caddy 将 `https://mijia.tikpal.cn/mijia/v1/pairing` 转发到它，`GET /healthz` 检查进程状态。
 
-## 独立内测圆屏
+## Tikpal Voice 登记
 
-在服务器的 `/etc/tikpal-mijia/device-keys.json` 为每台圆屏登记独立的随机密钥。维护时通过 USB 隐藏参数命令 `homeswitch.mijia.configure` 写入 `url`、`password` 和可选的米家 `region`（默认 `cn`）。固件将配置保存在应用自己的 NVS，使用系统证书验证 HTTPS 域名。
+服务维护人员在服务器的 `/etc/tikpal-mijia/device-keys.json` 为每台 Tikpal Voice 登记独立的随机密钥。通过 USB 隐藏参数命令 `homeswitch.mijia.configure` 写入正式 HTTPS `url`、该台设备的服务密钥 `password` 和可选的米家 `region`（默认 `cn`）。固件将配置保存在应用的 NVS 命名空间 `yk_homeswitch` 的 `mijia_https` 项中，使用系统证书验证 HTTPS 域名。服务密钥只能访问登记设备自身的授权会话，凭据更换时重新登记。
 
 内测网络无法解析域名时，可额外登记 ECS 的 IPv4 `address`。连接使用该地址，TLS 验证、SNI 和 HTTP Host 均继续使用 `url` 中的域名。ECS 地址变化后需更新这项登记。
 
