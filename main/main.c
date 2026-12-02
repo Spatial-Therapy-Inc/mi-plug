@@ -30,6 +30,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "plug_logic.h"
+#include "sdkconfig.h"
 #include "yaykit_app.h"
 #include "yaykit_key.h"
 #include "yaykit_link.h"
@@ -188,11 +189,20 @@ static uint32_t s_press_ms;
 static bool s_pressing_circle;
 static bool s_control_on;
 static bool s_cfg_open;
+static bool s_registration_open;
 static uint32_t s_cfg_opened_ms;
 static mijia_status_t s_cfg_last;
 static volatile bool s_want_cfg_toggle;  // the side key held: open / close the config page
 
 static void open_cfg(void);
+
+static bool pairing_available(void) {
+#if CONFIG_YAY_DEV
+    return true;  // Development builds can also use the USB companion.
+#else
+    return mijia_net_configured();
+#endif
+}
 
 static bool in_circle(const lv_point_t *p) {
     const int dx = p->x - YK_CX, dy = p->y - CIRCLE_CY;
@@ -221,7 +231,7 @@ static void control_current(void) {
 static void on_touch(lv_event_t *e) {
     const lv_event_code_t code = lv_event_get_code(e);
     lv_indev_t *indev = lv_indev_active();
-    if (!indev || s_cfg_open) return;
+    if (!indev || s_cfg_open || s_registration_open) return;
     lv_point_t p;
     lv_indev_get_point(indev, &p);
     if (code == LV_EVENT_PRESSED) {
@@ -472,9 +482,8 @@ static void build(void) {
     s_status = yk_ui_label(s_screen, "", 58, 330, 350, YK_SIZE_STATUS, YK_INK2);
     s_swipe = yk_ui_label(s_screen, "", 93, 354, 280, YK_SIZE_MIN, YK_INK2);
     s_manage = yk_ui_button(s_screen, T("+  添加设备", "+  Add devices"), 145, 375, 176, YK_TOUCH_MIN_H, on_cfg_button, NULL, YK_PANEL);
-    s_empty[0] = yk_ui_label(s_screen, T("还没有设备", "No devices yet"), 33, 150, 400, YK_SIZE_HEADING, YK_INK);
-    s_empty[1] = yk_ui_label(s_screen, T("授权米家，识别局域网设备", "Connect Xiaomi Home to find devices"), 53, 194, 360,
-                             YK_SIZE_MIN, YK_INK2);
+    s_empty[0] = yk_ui_label(s_screen, "", 53, 150, 360, YK_SIZE_HEADING, YK_INK);
+    s_empty[1] = yk_ui_label(s_screen, "", 53, 194, 360, YK_SIZE_STATUS, YK_INK2);
     s_empty[2] = yk_ui_button(s_screen, T("添加设备", "Add a device"), 143, 250, 180, 64, on_cfg_button, NULL, YK_CORAL);
 
     // Pairing overlay, from the authorization QR through the number of devices synced.
@@ -531,13 +540,27 @@ static void show(void) {
     const note_t note = count ? s_note[current] : NOTE_NONE;
     xSemaphoreGive(s_lock);
 
-    const bool empty = count == 0;
+    const bool can_add = pairing_available();
+    if (can_add || count == 0) s_registration_open = false;
+    const bool empty = count == 0 || s_registration_open;
     lv_obj_t *const page[] = {s_name, s_circle, s_status, s_manage};
     for (size_t i = 0; i < sizeof(page) / sizeof(page[0]); i++) lv_obj_set_hidden(page[i], empty);
-    for (int i = 0; i < 3; i++) lv_obj_set_hidden(s_empty[i], !empty);
-    lv_obj_set_hidden(s_swipe, count < 2);
-    if (empty) return;
+    lv_obj_set_hidden(s_empty[0], !empty);
+    lv_obj_set_hidden(s_empty[1], !empty);
+    lv_obj_set_hidden(s_empty[2], !empty || (!can_add && !s_registration_open));
+    lv_obj_set_hidden(s_swipe, empty || count < 2);
+    if (empty) {
+        lv_label_set_text_static(s_empty[0], can_add ? T("还没有设备", "No devices yet")
+                                                    : T("请先登记这台设备", "Register this Tikpal Voice"));
+        lv_label_set_text_static(s_empty[1], can_add ? T("授权米家，识别局域网设备", "Connect Xiaomi Home to find devices")
+                                                    : T("通过 Tikpal 帮助中心\n联系家电开关团队登记",
+                                                        "Contact Home Switch support\nthrough the Tikpal Help Center"));
+        lv_label_set_text_static(lv_obj_get_child(s_empty[2], 0), can_add ? T("添加设备", "Add a device") : T("返回", "Back"));
+        return;
+    }
 
+    lv_label_set_text_static(lv_obj_get_child(s_manage, 0), can_add ? T("+  添加设备", "+  Add devices")
+                                                                  : T("登记说明", "Registration"));
     lv_label_set_text(s_name, name);
     const bool on = power == POWER_ON;
     s_control_on = on;
@@ -599,12 +622,20 @@ static void tick(lv_timer_t *timer) {
     if (s_key_tap) {
         s_key_tap = false;
         if (s_cfg_open) close_cfg();
+        else if (s_registration_open) {
+            s_registration_open = false;
+            s_dirty = true;
+        }
         else control_current();
     }
     if (s_want_cfg_toggle) {
         s_want_cfg_toggle = false;
         if (s_cfg_open) close_cfg();
-        else open_cfg();
+        else if (pairing_available()) open_cfg();
+        else {
+            s_registration_open = !s_registration_open;
+            s_dirty = true;
+        }
     }
     if (s_cfg_open && lv_tick_elaps(s_cfg_opened_ms) >= CFG_TIMEOUT_MS) close_cfg();
     if (s_cfg_open) {
@@ -834,7 +865,8 @@ static esp_err_t plug_command(const char *name, const cJSON *args, cJSON *reply,
     }
     if (!strcmp(name, "homeswitch.mijia.configure")) {
         esp_err_t err = mijia_net_configure(args);
-        if (err != ESP_OK) *code = err == ESP_ERR_INVALID_ARG ? "BAD_PAIRING_DATA" : "SAVE_FAILED";
+        if (err == ESP_OK) s_dirty = true;
+        else *code = err == ESP_ERR_INVALID_ARG ? "BAD_PAIRING_DATA" : "SAVE_FAILED";
         return err;
     }
     if (!strcmp(name, "homeswitch.mijia")) {
